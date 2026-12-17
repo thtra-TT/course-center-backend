@@ -1,13 +1,18 @@
+require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
+const mongoose = require("mongoose");
+const Course = require("./models/Course");
+const { normalize } = Course;
+const seedCourses = require("./data/courses");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const MONGODB_URI = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/course_center";
 
-app.use(cors()); // cho phép frontend (React) gọi API sau này
+app.use(cors()); // cho phép frontend (React) gọi API
 app.use(express.json());
 
-// ---------- Dữ liệu ----------
 const center = {
   name: "Trung tâm Đào tạo Tin học TechViet",
   address: "123 Võ Văn Ngân, Phường Linh Chiểu, TP. Thủ Đức, TP. Hồ Chí Minh",
@@ -15,25 +20,8 @@ const center = {
   email: "contact@techviet.edu.vn",
 };
 
-const courses = [
-  { id: 1, courseName: "Lập trình Web với HTML, CSS, JavaScript", duration: 60, tuition: 3500000, description: "Nền tảng xây dựng giao diện web responsive từ cơ bản đến nâng cao.", status: true },
-  { id: 2, courseName: "ReactJS Căn bản", duration: 45, tuition: 4200000, description: "Xây dựng ứng dụng một trang (SPA) với React, Hooks và React Router.", status: true },
-  { id: 3, courseName: "Node.js và Express", duration: 48, tuition: 4500000, description: "Xây dựng RESTful API với Node.js, Express và triển khai lên Internet.", status: true },
-  { id: 4, courseName: "MongoDB cho lập trình viên", duration: 30, tuition: 3000000, description: "Thiết kế dữ liệu NoSQL, truy vấn và Mongoose.", status: false },
-  { id: 5, courseName: "Python cơ bản", duration: 40, tuition: 3200000, description: "Làm quen lập trình với Python, xử lý dữ liệu và viết script tự động.", status: true },
-  { id: 6, courseName: "Fullstack MERN", duration: 90, tuition: 9800000, description: "Kết hợp MongoDB, Express, React, Node.js để làm dự án hoàn chỉnh.", status: false },
-];
-
-// ---------- Hàm tiện ích ----------
-// Bỏ dấu tiếng Việt để tìm kiếm thuận tiện hơn
-const normalize = (str) =>
-  String(str)
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/đ/g, "d")
-    .replace(/Đ/g, "D")
-    .toLowerCase()
-    .trim();
+// Bọc handler async để lỗi DB được chuyển sang middleware xử lý lỗi
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 // ---------- Routes ----------
 app.get("/", (req, res) => {
@@ -51,7 +39,13 @@ app.get("/", (req, res) => {
 
 // Chức năng 1: kiểm tra trạng thái server
 app.get("/health", (req, res) => {
-  res.json({ status: "ok", message: "Server đang hoạt động", time: new Date().toISOString() });
+  const dbConnected = mongoose.connection.readyState === 1;
+  res.json({
+    status: "ok",
+    message: "Server đang hoạt động",
+    database: dbConnected ? "connected" : "disconnected",
+    time: new Date().toISOString(),
+  });
 });
 
 // Chức năng 2: thông tin trung tâm
@@ -60,47 +54,78 @@ app.get("/api/center", (req, res) => {
 });
 
 // Chức năng 5: tìm kiếm (phải khai báo TRƯỚC /api/courses/:id)
-app.get("/api/courses/search", (req, res) => {
-  const { name } = req.query;
-  if (!name || !String(name).trim()) {
-    return res.status(400).json({ message: "Vui lòng nhập tham số name, ví dụ: /api/courses/search?name=React" });
-  }
-  const keyword = normalize(name);
-  const result = courses.filter((c) => normalize(c.courseName).includes(keyword));
-  res.json({ count: result.length, data: result });
-});
+app.get(
+  "/api/courses/search",
+  wrap(async (req, res) => {
+    const { name } = req.query;
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ message: "Vui lòng nhập tham số name, ví dụ: /api/courses/search?name=React" });
+    }
+    const keyword = normalize(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); // escape regex
+    const data = await Course.find({ searchName: { $regex: keyword } }).sort({ id: 1 });
+    res.json({ count: data.length, data });
+  })
+);
 
 // Chức năng 3: danh sách khóa học (lọc ?status=true / false)
-app.get("/api/courses", (req, res) => {
-  const { status } = req.query;
-  let result = courses;
-  if (status !== undefined) {
-    if (status !== "true" && status !== "false") {
-      return res.status(400).json({ message: "Tham số status chỉ nhận true hoặc false" });
+app.get(
+  "/api/courses",
+  wrap(async (req, res) => {
+    const { status } = req.query;
+    const filter = {};
+    if (status !== undefined) {
+      if (status !== "true" && status !== "false") {
+        return res.status(400).json({ message: "Tham số status chỉ nhận true hoặc false" });
+      }
+      filter.status = status === "true";
     }
-    result = courses.filter((c) => c.status === (status === "true"));
-  }
-  res.json({ count: result.length, data: result });
-});
+    const data = await Course.find(filter).sort({ id: 1 });
+    res.json({ count: data.length, data });
+  })
+);
 
 // Chức năng 4: chi tiết khóa học
-app.get("/api/courses/:id", (req, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id)) {
-    return res.status(400).json({ message: "Mã khóa học không hợp lệ" });
-  }
-  const course = courses.find((c) => c.id === id);
-  if (!course) {
-    return res.status(404).json({ message: `Không tìm thấy khóa học có mã ${id}` });
-  }
-  res.json(course);
-});
+app.get(
+  "/api/courses/:id",
+  wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      return res.status(400).json({ message: "Mã khóa học không hợp lệ" });
+    }
+    const course = await Course.findOne({ id });
+    if (!course) {
+      return res.status(404).json({ message: `Không tìm thấy khóa học có mã ${id}` });
+    }
+    res.json(course);
+  })
+);
 
 // 404 cho đường dẫn không tồn tại
 app.use((req, res) => {
   res.status(404).json({ message: "Đường dẫn không tồn tại" });
 });
 
-app.listen(PORT, () => {
-  console.log(`Server đang chạy tại cổng ${PORT}`);
+// Xử lý lỗi chung
+app.use((err, req, res, next) => {
+  console.error(err);
+  res.status(500).json({ message: "Lỗi server" });
 });
+
+// ---------- Khởi động ----------
+async function start() {
+  try {
+    await mongoose.connect(MONGODB_URI);
+    console.log("Đã kết nối MongoDB:", mongoose.connection.host, "| DB:", mongoose.connection.name);
+    if ((await Course.countDocuments()) === 0) {
+      await Course.create(seedCourses);
+      console.log(`Đã nạp ${seedCourses.length} khóa học mẫu`);
+    }
+
+    app.listen(PORT, () => console.log(`Server đang chạy tại cổng ${PORT}`));
+  } catch (err) {
+    console.error("Không thể kết nối MongoDB:", err.message);
+    process.exit(1);
+  }
+}
+
+start();
